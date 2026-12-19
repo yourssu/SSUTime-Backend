@@ -11,6 +11,7 @@ import jakarta.persistence.JoinColumn
 import jakarta.persistence.ManyToOne
 import jakarta.persistence.Table
 import jakarta.persistence.UniqueConstraint
+import java.time.LocalDateTime
 
 @Entity
 @Table(
@@ -26,6 +27,12 @@ class UserDevice(
     val user: User,
     @Column(nullable = false)
     val fcmToken: String,
+    // Send outcomes are written by UserDeviceRepository update queries, so failing tokens can be inspected in the DB.
+    @Column(nullable = false, columnDefinition = "integer default 0")
+    val consecutiveFailureCount: Int = 0,
+    val lastFailedAt: LocalDateTime? = null,
+    @Column(length = 64)
+    val lastFailureCode: String? = null,
 ) : BaseEntity() {
     companion object {
         fun create(
