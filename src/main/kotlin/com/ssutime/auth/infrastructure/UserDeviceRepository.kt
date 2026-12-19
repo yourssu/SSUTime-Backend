@@ -3,6 +3,10 @@ package com.ssutime.auth.infrastructure
 import com.ssutime.auth.domain.User
 import com.ssutime.auth.domain.UserDevice
 import org.springframework.data.jpa.repository.JpaRepository
+import org.springframework.data.jpa.repository.Modifying
+import org.springframework.data.jpa.repository.Query
+import org.springframework.transaction.annotation.Transactional
+import java.time.LocalDateTime
 
 interface UserDeviceRepository : JpaRepository<UserDevice, Long> {
     fun findByUserAndFcmToken(
@@ -11,4 +15,26 @@ interface UserDeviceRepository : JpaRepository<UserDevice, Long> {
     ): UserDevice?
 
     fun findAllByUser(user: User): List<UserDevice>
+
+    @Modifying
+    @Transactional
+    @Query(
+        """
+        UPDATE UserDevice d
+        SET d.consecutiveFailureCount = d.consecutiveFailureCount + 1,
+            d.lastFailedAt = :failedAt,
+            d.lastFailureCode = :failureCode
+        WHERE d.id = :id
+        """,
+    )
+    fun recordSendFailure(
+        id: Long,
+        failureCode: String,
+        failedAt: LocalDateTime,
+    ): Int
+
+    @Modifying
+    @Transactional
+    @Query("UPDATE UserDevice d SET d.consecutiveFailureCount = 0 WHERE d.id = :id")
+    fun resetSendFailures(id: Long): Int
 }

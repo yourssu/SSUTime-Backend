@@ -1,7 +1,9 @@
 package com.ssutime.notification
 
 import com.google.firebase.ErrorCode
+import com.google.firebase.IncomingHttpResponse
 import com.google.firebase.messaging.FirebaseMessagingException
+import com.google.firebase.messaging.MessagingErrorCode
 import com.ssutime.auth.domain.User
 import com.ssutime.auth.domain.UserDevice
 import com.ssutime.auth.infrastructure.UserDeviceRepository
@@ -17,7 +19,9 @@ import com.ssutime.todo.domain.TodoType
 import com.ssutime.todo.domain.UserTodoStatus
 import com.ssutime.todo.infrastructure.UserTodoStatusRepository
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
+import io.mockk.runs
 import io.mockk.verify
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -48,6 +52,9 @@ class NotificationServiceTest {
     fun setUp() {
         every { users.findById(1) } returns Optional.of(user)
         every { devices.findAllByUser(user) } returns listOf(UserDevice.create(user, "token"))
+        every { devices.recordSendFailure(any(), any(), any()) } returns 1
+        every { devices.resetSendFailures(any()) } returns 1
+        every { devices.deleteById(any()) } just runs
         every { subjects.findAllById(any()) } returns listOf(Subject(10, 100, "데이터사이언스", "2026-2"))
         every { fcm.sendSilentPush(any(), any()) } answers {
             deliveredTokens.add(arg<String>(0))
@@ -248,23 +255,89 @@ class NotificationServiceTest {
 
     @Test
     fun `crawl trigger failure keeps the device and continues with other devices`() {
-        every { devices.findAllByUser(user) } returns
-            listOf(UserDevice.create(user, "broken"), UserDevice.create(user, "token"))
+        val broken = device("broken", id = 7)
+        every { devices.findAllByUser(user) } returns listOf(broken, device("token", id = 8))
         every { fcm.sendSilentPush("broken", any()) } throws messagingFailure()
         every { statuses.findThresholdNotificationsBetween(any(), any()) } returns listOf(item(1))
 
         service.triggerCrawlBeforeDeadlineApproaching(LocalDateTime.of(2026, 9, 19, 22, 57))
 
         assertEquals(listOf(mapOf("action" to "crawl_lms")), messages)
-        verify(exactly = 0) { devices.delete(any()) }
+        verify(exactly = 0) { devices.deleteById(any()) }
+        verify(exactly = 1) { devices.recordSendFailure(broken.id, "UNAVAILABLE", any()) }
     }
 
-    private fun messagingFailure(): FirebaseMessagingException =
+    @Test
+    fun `transient failure records the failure on the device and keeps it`() {
+        val broken = device("broken", id = 7)
+        every { devices.findAllByUser(user) } returns listOf(broken)
+        every { fcm.sendSilentPush("broken", any()) } throws messagingFailure(MessagingErrorCode.INTERNAL)
+        every { statuses.findThresholdNotifications(any()) } returns listOf(item(1))
+
+        service.sendDeadlineApproachingNotifications(now)
+
+        verify(exactly = 1) { devices.recordSendFailure(7, "INTERNAL", any()) }
+        verify(exactly = 0) { devices.deleteById(any()) }
+    }
+
+    @Test
+    fun `unregistered token deletes the device instead of recording a failure`() {
+        val stale = device("stale", id = 7)
+        every { devices.findAllByUser(user) } returns listOf(stale, device("token", id = 8))
+        every { fcm.sendSilentPush("stale", any()) } throws messagingFailure(MessagingErrorCode.UNREGISTERED)
+
+        service.sendCrawlSignal(user)
+
+        assertEquals(listOf("token"), deliveredTokens)
+        verify(exactly = 1) { devices.deleteById(7) }
+        verify(exactly = 0) { devices.recordSendFailure(any(), any(), any()) }
+    }
+
+    @Test
+    fun `failure without messaging error code is recorded with the platform error code`() {
+        every { devices.findAllByUser(user) } returns listOf(device("broken", id = 7))
+        every { fcm.sendSilentPush("broken", any()) } throws messagingFailure()
+
+        service.sendCrawlSignal(user)
+
+        verify(exactly = 1) { devices.recordSendFailure(7, "UNAVAILABLE", any()) }
+    }
+
+    @Test
+    fun `successful send resets the failure count of a previously failing device`() {
+        every { devices.findAllByUser(user) } returns listOf(device("token", id = 7, consecutiveFailureCount = 3))
+
+        service.sendCrawlSignal(user)
+
+        verify(exactly = 1) { devices.resetSendFailures(7) }
+    }
+
+    @Test
+    fun `successful send to a healthy device does not write failure state`() {
+        service.sendCrawlSignal(user)
+
+        assertEquals(listOf("token"), deliveredTokens)
+        verify(exactly = 0) { devices.resetSendFailures(any()) }
+        verify(exactly = 0) { devices.recordSendFailure(any(), any(), any()) }
+    }
+
+    private fun device(
+        token: String,
+        id: Long,
+        consecutiveFailureCount: Int = 0,
+    ): UserDevice = UserDevice(id = id, user = user, fcmToken = token, consecutiveFailureCount = consecutiveFailureCount)
+
+    private fun messagingFailure(messagingErrorCode: MessagingErrorCode? = null): FirebaseMessagingException =
         // Firebase exposes no public constructor for messaging exceptions.
         FirebaseMessagingException::class.java
-            .getDeclaredConstructor(ErrorCode::class.java, String::class.java)
-            .apply { isAccessible = true }
-            .newInstance(ErrorCode.UNAVAILABLE, "FCM unavailable")
+            .getDeclaredConstructor(
+                ErrorCode::class.java,
+                String::class.java,
+                Throwable::class.java,
+                IncomingHttpResponse::class.java,
+                MessagingErrorCode::class.java,
+            ).apply { isAccessible = true }
+            .newInstance(ErrorCode.UNAVAILABLE, "FCM unavailable", null, null, messagingErrorCode)
 
     @Test
     fun `board preserves legacy payload`() {
@@ -291,5 +364,15 @@ class NotificationServiceTest {
         service.onNewBoardDetected(NewBoardDetected("token", "제출 게시판", user.id))
         verify(exactly = 0) { fcm.sendSilentPush(any(), any()) }
         verify(exactly = 0) { devices.findByUserAndFcmToken(any(), any()) }
+    }
+
+    @Test
+    fun `board notification failure is recorded on the reporting device`() {
+        every { devices.findByUserAndFcmToken(user, "token") } returns device("token", id = 7)
+        every { fcm.sendSilentPush("token", any()) } throws messagingFailure(MessagingErrorCode.QUOTA_EXCEEDED)
+
+        service.onNewBoardDetected(NewBoardDetected("token", "제출 게시판", user.id))
+
+        verify(exactly = 1) { devices.recordSendFailure(7, "QUOTA_EXCEEDED", any()) }
     }
 }

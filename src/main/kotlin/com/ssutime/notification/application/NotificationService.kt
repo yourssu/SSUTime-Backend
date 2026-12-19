@@ -1,6 +1,9 @@
 package com.ssutime.notification.application
 
 import com.google.firebase.messaging.FirebaseMessagingException
+import com.google.firebase.messaging.MessagingErrorCode
+import com.ssutime.auth.domain.User
+import com.ssutime.auth.domain.UserDevice
 import com.ssutime.auth.infrastructure.UserDeviceRepository
 import com.ssutime.auth.infrastructure.UserRepository
 import com.ssutime.common.exception.InvalidRequestException
@@ -61,9 +64,9 @@ class NotificationService(
     fun onNewBoardDetected(event: NewBoardDetected) {
         val user = userRepository.findById(event.userId).orElse(null) ?: return
         if (!user.notificationEnabled) return
-        if (userDeviceRepository.findByUserAndFcmToken(user, event.fcmToken) == null) return
+        val device = userDeviceRepository.findByUserAndFcmToken(user, event.fcmToken) ?: return
         sendSilentPush(
-            event.fcmToken,
+            device,
             mapOf("type" to "newBoard", "title" to event.title),
         )
     }
@@ -97,8 +100,7 @@ class NotificationService(
                     devices
                         .map { device ->
                             sendOnce(
-                                userDeviceId = device.id,
-                                fcmToken = device.fcmToken,
+                                device = device,
                                 scheduledDate = todo.dueDate.toLocalDate(),
                                 groupKey = "todo:${todo.id}",
                                 data = data,
@@ -123,20 +125,24 @@ class NotificationService(
             .forEach { userId ->
                 val user = userRepository.findById(userId).orElse(null) ?: return@forEach
                 if (!user.notificationEnabled) return@forEach
-                // Crawl signals are best effort and must not claim notification delivery slots.
-                userDeviceRepository.findAllByUser(user).forEach { device ->
-                    sendSilentPush(device.fcmToken, mapOf("action" to "crawl_lms"))
-                }
+                sendCrawlSignal(user)
             }
     }
 
+    // Crawl signals are best effort and must not claim notification delivery slots.
+    fun sendCrawlSignal(user: User) {
+        userDeviceRepository.findAllByUser(user).forEach { device ->
+            sendSilentPush(device, mapOf("action" to "crawl_lms"))
+        }
+    }
+
     private fun sendOnce(
-        userDeviceId: Long,
-        fcmToken: String,
+        device: UserDevice,
         scheduledDate: LocalDate,
         groupKey: String,
         data: Map<String, String>,
     ): Boolean {
+        val userDeviceId = device.id
         val now = LocalDateTime.now()
         notificationDeliveryRepository.insertIfAbsent(userDeviceId, DEADLINE_APPROACHING, scheduledDate, groupKey, now)
         val claimToken = UUID.randomUUID().toString()
@@ -161,7 +167,7 @@ class NotificationService(
             )
         }
 
-        if (sendSilentPush(fcmToken, data)) {
+        if (sendSilentPush(device, data)) {
             notificationDeliveryRepository.markSent(claimToken, LocalDateTime.now())
             return true
         }
@@ -170,17 +176,33 @@ class NotificationService(
     }
 
     private fun sendSilentPush(
-        fcmToken: String,
+        device: UserDevice,
         data: Map<String, String>,
-    ): Boolean =
+    ): Boolean {
         try {
-            fcmClient.sendSilentPush(fcmToken, data)
-            true
+            fcmClient.sendSilentPush(device.fcmToken, data)
         } catch (exception: FirebaseMessagingException) {
             // A failed device must not prevent delivery to the remaining recipients.
-            log.warn("Notification could not be sent ({})", exception.javaClass.simpleName, exception)
-            false
+            recordSendFailure(device, exception)
+            return false
         }
+        if (device.consecutiveFailureCount > 0) userDeviceRepository.resetSendFailures(device.id)
+        return true
+    }
+
+    private fun recordSendFailure(
+        device: UserDevice,
+        exception: FirebaseMessagingException,
+    ) {
+        val failureCode = exception.messagingErrorCode?.name ?: exception.errorCode.name
+        log.warn("Notification could not be sent to device {} ({})", device.id, failureCode, exception)
+        // Only UNREGISTERED means the token is permanently dead; other errors may be transient or server-side.
+        if (exception.messagingErrorCode == MessagingErrorCode.UNREGISTERED) {
+            userDeviceRepository.deleteById(device.id)
+        } else {
+            userDeviceRepository.recordSendFailure(device.id, failureCode, LocalDateTime.now())
+        }
+    }
 
     companion object {
         private const val CLAIM_LEASE_MINUTES = 30L

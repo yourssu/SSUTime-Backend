@@ -3,12 +3,28 @@
 - 할 일 알림은 마감 N분 전 개별 알림(`deadlineApproaching`) 한 종류다. 09:00·18:00 정시 알림(당일 마감, D-1~3 마감 묶음, 신규 할 일 묶음)은 보내지 않는다.
 - 매분 `notifyAt`(`dueDate - notificationThresholdMinutes`, 한국 로컬 시간)이 지났고 `notificationSent = false`인 미완료 항목 중 마감이 아직 지나지 않은 항목이 대상이다. 마감 시각은 한국 로컬 시간이다. 마감이 지난 항목은 발송하지 않으므로 threshold가 0이면 이 알림은 나가지 않는다.
 - 마감 N분 전 알림은 사용자의 모든 기기에 발송(또는 이미 발송)된 경우에만 `notificationSent = true`로 표시한다. 일부 기기가 실패하면 다음 분에 다시 시도하고, 이미 받은 기기는 발송 슬롯으로 중복을 막는다. 알림 OFF 사용자는 표시하지 않고 건너뛴다. 발송 이후 `dueDate`가 바뀌어도 다시 발송하지 않는다.
-- 마감 N분 전 알림 2분 전에 해당 사용자의 모든 기기로 기존 크롤링 신호(`action=crawl_lms`)를 한 번 보내 과제 완료 정보를 먼저 동기화한다. 매분 현재 분 기준 `(+1분, +2분]` 구간에 `notifyAt`이 있는 미발송·미완료 항목이 대상이며, threshold가 0인 항목과 알림 OFF 사용자는 제외한다. 발송 슬롯과 `notificationSent`는 건드리지 않고, 실패해도 재시도하거나 기기를 삭제하지 않는다.
+- 마감 N분 전 알림 2분 전에 해당 사용자의 모든 기기로 기존 크롤링 신호(`action=crawl_lms`)를 한 번 보내 과제 완료 정보를 먼저 동기화한다. 매분 현재 분 기준 `(+1분, +2분]` 구간에 `notifyAt`이 있는 미발송·미완료 항목이 대상이며, threshold가 0인 항목과 알림 OFF 사용자는 제외한다. 발송 슬롯과 `notificationSent`는 건드리지 않고, 실패해도 재시도하지 않는다.
 - 시스템 알림 OFF이면 마감 N분 전, 게시판 알림 모두 발송하지 않는다.
 
 ## 구현
 
 기존 `NotificationScheduler`가 실행 시점을, `NotificationService`가 대상 조회·데이터 구성과 발송을 담당한다. 기존 `taskExecutor`에서 비동기로 보내며 FCM 호출 중 DB 트랜잭션을 유지하지 않는다. 기기 하나의 실패는 로그를 남기고 나머지 발송을 계속한다.
+
+15분 주기 크롤링 신호(`CrawlTriggerScheduler`)도 `NotificationService.sendCrawlSignal()`로 보내므로, 모든 FCM 발송이 같은 실패 처리를 따른다.
+
+### FCM 토큰 발송 실패
+
+- FCM이 `UNREGISTERED`(앱 삭제·토큰 만료로 다시는 받을 수 없는 토큰)를 반환하면 해당 기기(`user_devices`)를 삭제한다.
+- 그 외 실패(`UNAVAILABLE`, `INTERNAL`, `QUOTA_EXCEEDED`, `INVALID_ARGUMENT`, 인증 설정 오류 등)는 일시적이거나 서버 측 문제일 수 있으므로 기기를 삭제하지 않는다. 대신 `consecutive_failure_count`를 1 올리고 `last_failed_at`, `last_failure_code`를 기록한다. 실패 코드는 FCM 메시징 에러 코드이고, 없으면 플랫폼 에러 코드다.
+- 실패 기록이 있는 기기로 발송에 성공하면 `consecutive_failure_count`만 0으로 초기화한다. `last_failed_at`, `last_failure_code`는 마지막 실패 이력으로 남는다.
+- 실패 중인 토큰은 DB에서 확인하고 필요하면 직접 삭제한다.
+
+```sql
+SELECT id, user_id, consecutive_failure_count, last_failed_at, last_failure_code
+FROM user_devices
+WHERE consecutive_failure_count > 0
+ORDER BY consecutive_failure_count DESC;
+```
 
 발송 전 `(기기, 알림 종류, 기준일, 그룹 키)` 슬롯을 `notification_deliveries`에서 원자적으로 선점한다. 알림 종류는 `deadlineApproaching`, 그룹 키는 할 일 ID(`todo:{id}`), 기준일은 해당 할 일의 마감일이다. 기존 정시 알림 이력(`dueToday`, `newTodo`, `group` 키 등)은 테이블에 남아 있다. 성공한 슬롯은 다시 발송하지 않고, 실패한 슬롯은 즉시 해제한다. 처리 중 프로세스가 종료된 슬롯은 30분 뒤 다시 선점할 수 있다. 발송 완료로 표시되지 않은 항목은 매분 실행에서 마감 전까지 다시 시도된다.
 
