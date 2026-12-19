@@ -19,9 +19,7 @@ import com.ssutime.todo.domain.TodoType
 import com.ssutime.todo.domain.UserTodoStatus
 import com.ssutime.todo.infrastructure.UserTodoStatusRepository
 import io.mockk.every
-import io.mockk.just
 import io.mockk.mockk
-import io.mockk.runs
 import io.mockk.verify
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -54,7 +52,7 @@ class NotificationServiceTest {
         every { devices.findAllByUser(user) } returns listOf(UserDevice.create(user, "token"))
         every { devices.recordSendFailure(any(), any(), any()) } returns 1
         every { devices.resetSendFailures(any()) } returns 1
-        every { devices.deleteById(any()) } just runs
+        every { devices.deleteDevice(any()) } returns 1
         every { subjects.findAllById(any()) } returns listOf(Subject(10, 100, "데이터사이언스", "2026-2"))
         every { fcm.sendSilentPush(any(), any()) } answers {
             deliveredTokens.add(arg<String>(0))
@@ -263,7 +261,7 @@ class NotificationServiceTest {
         service.triggerCrawlBeforeDeadlineApproaching(LocalDateTime.of(2026, 9, 19, 22, 57))
 
         assertEquals(listOf(mapOf("action" to "crawl_lms")), messages)
-        verify(exactly = 0) { devices.deleteById(any()) }
+        verify(exactly = 0) { devices.deleteDevice(any()) }
         verify(exactly = 1) { devices.recordSendFailure(broken.id, "UNAVAILABLE", any()) }
     }
 
@@ -277,7 +275,7 @@ class NotificationServiceTest {
         service.sendDeadlineApproachingNotifications(now)
 
         verify(exactly = 1) { devices.recordSendFailure(7, "INTERNAL", any()) }
-        verify(exactly = 0) { devices.deleteById(any()) }
+        verify(exactly = 0) { devices.deleteDevice(any()) }
     }
 
     @Test
@@ -289,7 +287,7 @@ class NotificationServiceTest {
         service.sendCrawlSignal(user)
 
         assertEquals(listOf("token"), deliveredTokens)
-        verify(exactly = 1) { devices.deleteById(7) }
+        verify(exactly = 1) { devices.deleteDevice(7) }
         verify(exactly = 0) { devices.recordSendFailure(any(), any(), any()) }
     }
 
@@ -304,28 +302,22 @@ class NotificationServiceTest {
     }
 
     @Test
-    fun `successful send resets the failure count of a previously failing device`() {
-        every { devices.findAllByUser(user) } returns listOf(device("token", id = 7, consecutiveFailureCount = 3))
+    fun `successful send resets failures even when the device failed earlier in the same run`() {
+        // The device list is loaded once per user, so its in-memory count misses failures from earlier items.
+        every { devices.findAllByUser(user) } returns listOf(device("token", id = 7))
+        every { fcm.sendSilentPush("token", any()) } throws messagingFailure(MessagingErrorCode.UNAVAILABLE) andThen Unit
+        every { statuses.findThresholdNotifications(any()) } returns listOf(item(1), item(1))
 
-        service.sendCrawlSignal(user)
+        service.sendDeadlineApproachingNotifications(now)
 
+        verify(exactly = 1) { devices.recordSendFailure(7, "UNAVAILABLE", any()) }
         verify(exactly = 1) { devices.resetSendFailures(7) }
-    }
-
-    @Test
-    fun `successful send to a healthy device does not write failure state`() {
-        service.sendCrawlSignal(user)
-
-        assertEquals(listOf("token"), deliveredTokens)
-        verify(exactly = 0) { devices.resetSendFailures(any()) }
-        verify(exactly = 0) { devices.recordSendFailure(any(), any(), any()) }
     }
 
     private fun device(
         token: String,
         id: Long,
-        consecutiveFailureCount: Int = 0,
-    ): UserDevice = UserDevice(id = id, user = user, fcmToken = token, consecutiveFailureCount = consecutiveFailureCount)
+    ): UserDevice = UserDevice(id = id, user = user, fcmToken = token)
 
     private fun messagingFailure(messagingErrorCode: MessagingErrorCode? = null): FirebaseMessagingException =
         // Firebase exposes no public constructor for messaging exceptions.

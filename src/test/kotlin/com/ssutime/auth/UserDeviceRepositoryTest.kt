@@ -45,5 +45,19 @@ class UserDeviceRepositoryTest
             // The last failure stays as history for operators.
             assertEquals(secondFailure, recovered.lastFailedAt)
             assertEquals("INTERNAL", recovered.lastFailureCode)
+            // Healthy devices are left untouched.
+            assertEquals(0, repository.resetSendFailures(device.id))
+        }
+
+        @Test
+        fun `deleting an already removed device is a no-op`() {
+            val user = entityManager.persist(User.create("auth-key", "20****01"))
+            val device = entityManager.persist(UserDevice.create(user, "token"))
+            entityManager.flush()
+            entityManager.clear()
+
+            assertEquals(1, repository.deleteDevice(device.id))
+            assertEquals(0, repository.deleteDevice(device.id))
+            assertEquals(false, repository.existsById(device.id))
         }
     }

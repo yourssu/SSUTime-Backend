@@ -35,6 +35,12 @@ interface UserDeviceRepository : JpaRepository<UserDevice, Long> {
 
     @Modifying
     @Transactional
-    @Query("UPDATE UserDevice d SET d.consecutiveFailureCount = 0 WHERE d.id = :id")
+    @Query("UPDATE UserDevice d SET d.consecutiveFailureCount = 0 WHERE d.id = :id AND d.consecutiveFailureCount > 0")
     fun resetSendFailures(id: Long): Int
+
+    // A bulk delete stays a no-op when a concurrent run has already removed the device.
+    @Modifying
+    @Transactional
+    @Query("DELETE FROM UserDevice d WHERE d.id = :id")
+    fun deleteDevice(id: Long): Int
 }

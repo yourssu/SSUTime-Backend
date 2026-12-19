@@ -186,7 +186,8 @@ class NotificationService(
             recordSendFailure(device, exception)
             return false
         }
-        if (device.consecutiveFailureCount > 0) userDeviceRepository.resetSendFailures(device.id)
+        // The loaded device may predate a failure earlier in this run, so the reset is left to the query condition.
+        userDeviceRepository.resetSendFailures(device.id)
         return true
     }
 
@@ -198,7 +199,7 @@ class NotificationService(
         log.warn("Notification could not be sent to device {} ({})", device.id, failureCode, exception)
         // Only UNREGISTERED means the token is permanently dead; other errors may be transient or server-side.
         if (exception.messagingErrorCode == MessagingErrorCode.UNREGISTERED) {
-            userDeviceRepository.deleteById(device.id)
+            userDeviceRepository.deleteDevice(device.id)
         } else {
             userDeviceRepository.recordSendFailure(device.id, failureCode, LocalDateTime.now())
         }
